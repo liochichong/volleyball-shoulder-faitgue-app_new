@@ -1,0 +1,610 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>排球選手肩部健康研究工具</title>
+    <!-- 載入核心庫 -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <script src="https://cdn.sheetjs.com/xlsx-0.20.1/package/dist/xlsx.full.min.js"></script>
+    
+    <!-- 強制 Babel 使用 Classic JSX 編譯模式，避免 react/jsx-runtime 解析錯誤 -->
+    <script>
+        Babel.registerPreset('react-classic', {
+            presets: [
+                [Babel.availablePresets['react'], { runtime: 'classic' }]
+            ]
+        });
+    </script>
+
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;600;800&display=swap');
+        :root { --app-max-width: 448px; }
+        body { font-family: 'Plus Jakarta Sans', sans-serif; background: #f8fafc; margin: 0; padding: 0; color: #1e293b; overflow: hidden; }
+        
+        /* 核心佈局容器：確保在手機上呈現 App 感 */
+        .app-container { 
+            width: 100%; 
+            max-width: var(--app-max-width); 
+            height: 100vh; 
+            height: 100dvh; 
+            background: white; 
+            margin: 0 auto; 
+            display: flex; 
+            flex-direction: column; 
+            position: relative; 
+            box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.1); 
+        }
+        
+        .content-wrapper { 
+            flex: 1; 
+            overflow-y: auto; 
+            -webkit-overflow-scrolling: touch; 
+        }
+
+        /* 輸入框優化：強制顯示數字鍵盤 */
+        input::-webkit-outer-spin-button, 
+        input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+        input[type=number] { -moz-appearance: textfield; }
+        
+        select { 
+            background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 24 24' stroke='%2394a3b8'%3E%3Cpath stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='M19 9l-7 7-7-7'%3E%3C/path%3E%3C/svg%3E"); 
+            background-repeat: no-repeat; 
+            background-position: right 1rem center; 
+            background-size: 1em; 
+            -webkit-appearance: none; 
+            appearance: none; 
+        }
+
+        .animate-in { animation: fadeIn 0.4s ease-out; }
+        @keyframes fadeIn { 
+            from { opacity: 0; transform: translateY(10px); } 
+            to { opacity: 1; transform: translateY(0); } 
+        }
+
+        /* 底部按鈕區安全空間 */
+        .pb-safe-area { padding-bottom: 220px; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <!-- 加入 data-presets="react-classic" 來使用我們定義好的傳統 JSX 編譯模式 -->
+    <script type="text/babel" data-type="module" data-presets="react-classic">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, collection, onSnapshot, deleteDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // --- Firebase 初始化 ---
+        const firebaseConfig = JSON.parse(typeof window.__firebase_config !== 'undefined' ? window.__firebase_config : '{}');
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+        const appId = typeof window.__app_id !== 'undefined' ? window.__app_id : 'volleyball-shoulder-research';
+
+        const { useState, useEffect, useMemo, useRef } = React;
+
+        // --- Icon 組件 (防崩潰處理) ---
+        const Icon = ({ name, size = 20, className = "" }) => {
+            const wrapperRef = useRef(null);
+            useEffect(() => {
+                if (wrapperRef.current && window.lucide) {
+                    wrapperRef.current.innerHTML = `<i data-lucide="${name}"></i>`;
+                    window.lucide.createIcons({
+                        root: wrapperRef.current,
+                        attrs: { width: size, height: size, class: className }
+                    });
+                }
+            }, [name, size, className]);
+            return <span ref={wrapperRef} style={{ display: 'inline-flex', width: size, height: size }} className={className} />;
+        };
+
+        // --- 統計輔助函式 ---
+        const calculateMean = (arr) => {
+            const nums = arr.map(Number).filter(n => !isNaN(n) && n !== 0);
+            return nums.length ? (nums.reduce((a, b) => a + b, 0) / nums.length).toFixed(2) : "0.00";
+        };
+
+        const calculateSD = (arr) => {
+            const nums = arr.map(Number).filter(n => !isNaN(n) && n !== 0);
+            if (nums.length < 2) return "0.00";
+            const avg = nums.reduce((a, b) => a + b, 0) / nums.length;
+            const squareDiffs = nums.map(v => Math.pow(v - avg, 2));
+            return Math.sqrt(squareDiffs.reduce((a, b) => a + b, 0) / (nums.length - 1)).toFixed(2);
+        };
+
+        // --- 子組件：Header ---
+        const Header = ({ title, showBack = false, onBack }) => (
+            <header className="bg-white border-b border-slate-100 p-4 sticky top-0 z-50 flex items-center justify-between w-full shadow-sm">
+                <div className="flex items-center gap-3 text-left">
+                    {showBack && (
+                        <button onClick={onBack} className="p-2 bg-slate-50 rounded-full text-slate-600 active:scale-95 transition-transform">
+                            <Icon name="chevron-left" size={18} />
+                        </button>
+                    )}
+                    <h1 className="font-extrabold text-lg tracking-tight text-slate-800">{title}</h1>
+                </div>
+                {!showBack && <Icon name="activity" className="text-blue-500" size={22} />}
+            </header>
+        );
+
+        // --- 子組件：Dashboard ---
+        const Dashboard = ({ cases, onAdd, onEdit, onDelete, onExport, isLoading }) => (
+            <main className="p-5 space-y-6 pb-32 text-left animate-in">
+                <div className="grid grid-cols-2 gap-4">
+                    <div className="bg-white p-5 rounded-3xl shadow-sm border border-slate-100 relative overflow-hidden">
+                        <div className="absolute top-0 right-0 p-3 opacity-5"><Icon name="users" size={48}/></div>
+                        <p className="text-slate-400 text-[10px] uppercase font-bold tracking-widest text-left">總樣本數</p>
+                        <h2 className="text-4xl font-black text-slate-800 mt-1">{cases.length}</h2>
+                    </div>
+                    <div className="bg-blue-600 p-5 rounded-3xl shadow-md text-white relative overflow-hidden">
+                        <div className="absolute top-0 right-0 p-3 opacity-20"><Icon name="check-circle-2" size={48}/></div>
+                        <p className="text-blue-200 text-[10px] uppercase font-bold tracking-widest text-left">符合資格</p>
+                        <h2 className="text-4xl font-black mt-1">{cases.filter(c => c.isEligible).length}</h2>
+                    </div>
+                </div>
+
+                <div className="space-y-4">
+                    <div className="flex justify-between items-end px-1">
+                        <h3 className="text-sm font-bold text-slate-400 uppercase tracking-widest">雲端收案紀錄</h3>
+                        {cases.length > 0 && (
+                            <button onClick={onExport} className="text-xs font-bold flex items-center gap-1 px-3 py-1.5 rounded-full text-blue-600 bg-blue-50 active:scale-95 transition-all">
+                                <Icon name="download" size={14}/> 匯出 Excel
+                            </button>
+                        )}
+                    </div>
+                    {isLoading ? (
+                        <div className="py-20 flex flex-col items-center justify-center bg-slate-50 rounded-[40px] border-2 border-dashed border-slate-200 text-slate-400 text-center">
+                            <Icon name="refresh-cw" className="animate-spin mb-2 mx-auto opacity-20" size={32} />
+                            <p className="text-sm">資料同步中...</p>
+                        </div>
+                    ) : cases.length === 0 ? (
+                        <div className="py-20 flex flex-col items-center justify-center bg-slate-50 rounded-[40px] border-2 border-dashed border-slate-200 text-slate-400 text-center">
+                            <Icon name="users" size={40} className="mb-2 opacity-20 mx-auto"/>
+                            <p className="text-sm">尚無雲端資料</p>
+                        </div>
+                    ) : (
+                        <div className="grid gap-3">
+                            {cases.map(c => (
+                                <div key={c.id} className="bg-white p-4 rounded-[28px] border border-slate-100 shadow-sm flex items-center justify-between">
+                                    <div className="flex items-center gap-4 text-left">
+                                        <div className={`w-2 h-10 rounded-full ${c.isEligible ? 'bg-green-500 shadow-[0_0_8px_rgba(34,197,94,0.3)]' : 'bg-red-400'}`}></div>
+                                        <div>
+                                            <p className="font-bold text-slate-800 text-lg">{c.name || "未命名"}</p>
+                                            <p className="text-[10px] text-slate-400 font-bold uppercase tracking-tight">{c.position} · BMI {c.bmi || '--'}</p>
+                                        </div>
+                                    </div>
+                                    <div className="flex gap-1">
+                                        <button onClick={() => onEdit(c)} className="p-3 text-slate-400 hover:bg-slate-50 rounded-2xl active:scale-90 transition-all"><Icon name="edit" size={18} /></button>
+                                        <button onClick={() => onDelete(c.id)} className="p-3 text-slate-400 hover:text-red-500 hover:bg-red-50 rounded-2xl active:scale-90 transition-all"><Icon name="trash-2" size={18} /></button>
+                                    </div>
+                                </div>
+                            ))}
+                        </div>
+                    )}
+                </div>
+                <button onClick={onAdd} className="fixed bottom-8 left-1/2 -translate-x-1/2 bg-slate-900 text-white px-10 py-5 rounded-full shadow-2xl flex items-center gap-3 font-bold hover:scale-105 active:scale-95 transition-all z-50 whitespace-nowrap">
+                    <Icon name="user-plus" size={20} /> 開始新收案
+                </button>
+            </main>
+        );
+
+        // --- 子組件：AddCaseForm ---
+        const AddCaseForm = ({ formData, setFormData, onSave, onCancel, editingId, bmi, baselineMean }) => {
+            const [step, setStep] = useState(1);
+            
+            const inputClass = "w-full bg-slate-50 border border-slate-200 rounded-2xl p-4 focus:ring-4 focus:ring-blue-100 border-none outline-none transition-all text-slate-700 font-medium text-left";
+            const labelClass = "text-[11px] font-black text-slate-400 uppercase tracking-widest ml-1 mb-2 block mt-6 text-left";
+            const errorLabelClass = "text-[10px] font-bold text-red-500 flex items-center gap-1 mt-1 ml-1 text-left";
+
+            // 選項處理函式
+            const handleSDTProminence = (val) => {
+                if (val === 'No') {
+                    setFormData({ ...formData, sdt: { scapularProminence: 'No', type: ['Type IV (正常)'] } });
+                } else {
+                    setFormData({ ...formData, sdt: { scapularProminence: 'Yes', type: [] } });
+                }
+            };
+
+            const toggleKMRTItem = (item) => {
+                const currentItems = formData.kmrt.uncontrol || [];
+                const newList = currentItems.includes(item) ? currentItems.filter(i => i !== item) : [...currentItems, item];
+                setFormData({ ...formData, kmrt: { ...formData.kmrt, uncontrol: newList } });
+            };
+
+            const toggleSDTType = (type) => {
+                const currentTypes = formData.sdt.type || [];
+                const newList = currentTypes.includes(type) ? currentTypes.filter(t => t !== type) : [...currentTypes, type];
+                setFormData({ ...formData, sdt: { ...formData.sdt, type: newList } });
+            };
+
+            // 各步驟完成狀態判定
+            const isStep1Complete = useMemo(() => {
+                const basicFilled = formData.name && formData.age && formData.height && formData.weight && formData.yearsPlayed && formData.trainingHours;
+                const painCheck = formData.pain6Months !== null && (formData.pain6Months === 'No' || (formData.painDetails.location && formData.painDetails.nrs !== ''));
+                const surgeryCheck = formData.surgeryHistory !== null && (formData.surgeryHistory === 'No' || (formData.surgeryDetails.time && formData.surgeryDetails.reason && formData.surgeryDetails.content));
+                return basicFilled && painCheck && surgeryCheck;
+            }, [formData]);
+
+            const isStep2Complete = useMemo(() => {
+                const kmrtCheck = formData.kmrt.success !== null && (formData.kmrt.success === true || (formData.kmrt.success === false && (formData.kmrt.uncontrol?.length > 0)));
+                const sdtCheck = formData.sdt.scapularProminence !== null && (formData.sdt.scapularProminence === 'No' || (formData.sdt.scapularProminence === 'Yes' && (formData.sdt.type?.length > 0)));
+                return kmrtCheck && sdtCheck;
+            }, [formData]);
+
+            const isStep3Complete = useMemo(() => formData.baselineStrength.every(v => v !== '' && !isNaN(v) && Number(v) > 0), [formData.baselineStrength]);
+            const isStep4Complete = useMemo(() => formData.fatigueSets.length > 0 && formData.fatigueSets.every(s => s.reps !== '' && s.rpe !== '' && s.strength !== ''), [formData.fatigueSets]);
+
+            const validation = {
+                age: formData.age !== '' && (Number(formData.age) < 18 || Number(formData.age) > 35),
+                years: formData.yearsPlayed !== '' && Number(formData.yearsPlayed) < 2,
+                hours: formData.trainingHours !== '' && Number(formData.trainingHours) < 4,
+                nrs: formData.pain6Months === 'Yes' && Number(formData.painDetails.nrs) >= 3,
+                surgery: formData.surgeryHistory === 'Yes'
+            };
+
+            const isEligibleNow = !validation.age && !validation.years && !validation.hours && !validation.nrs && !validation.surgery;
+
+            const stepIcons = [
+                { id: 1, icon: "users", label: "基本", complete: isStep1Complete },
+                { id: 2, icon: "clipboard-check", label: "動控", complete: isStep2Complete },
+                { id: 3, icon: "activity", label: "基準", complete: isStep3Complete },
+                { id: 4, icon: "file-spreadsheet", label: "疲勞", complete: isStep4Complete }
+            ];
+
+            return (
+                <div className="flex flex-col h-full overflow-hidden">
+                    <div className="bg-white px-6 pt-4 pb-2 z-10 shadow-sm w-full max-w-md mx-auto">
+                        <div className="flex justify-between items-center mb-2 px-2 relative text-left text-slate-700 font-bold">
+                            <div className="absolute top-5 left-8 right-8 h-0.5 bg-slate-100 -z-0"></div>
+                            {stepIcons.map(s => (
+                                <button key={s.id} onClick={() => setStep(s.id)} className="flex flex-col items-center gap-2 z-10">
+                                    <div className={`w-10 h-10 rounded-2xl flex items-center justify-center transition-all duration-300 transform ${step === s.id ? 'bg-slate-900 text-white shadow-xl scale-105' : s.complete ? 'bg-green-500 text-white shadow-md' : 'bg-slate-100 text-slate-300'}`}>
+                                        {s.complete && step !== s.id ? <Icon name="check" size={16}/> : <Icon name={s.icon} size={16}/>}
+                                    </div>
+                                    <span className={`text-[10px] font-black transition-colors ${step === s.id ? 'text-slate-900' : s.complete ? 'text-green-600' : 'text-slate-300'}`}>{s.label}</span>
+                                </button>
+                            ))}
+                        </div>
+                    </div>
+
+                    <div className="flex-1 overflow-y-auto px-6 pb-safe-area w-full max-w-md mx-auto">
+                        {step === 1 && (
+                            <div className="space-y-2 py-4 animate-in">
+                                <div className="flex justify-between items-center mb-2">
+                                    <h2 className="text-2xl font-black text-slate-800 tracking-tight">基本資料篩選</h2>
+                                    {!isEligibleNow && <span className="bg-red-100 text-red-600 text-[10px] font-black px-2 py-1 rounded-lg flex items-center gap-1 animate-pulse"><Icon name="x-circle" size={12}/> 不符合收案資格</span>}
+                                </div>
+                                <label className={labelClass}>受試者姓名</label>
+                                <input className={inputClass} value={formData.name} onChange={e => setFormData({...formData, name: e.target.value})} placeholder="例如：王大明" />
+                                <div className="grid grid-cols-2 gap-4">
+                                    <div>
+                                        <label className={labelClass}>年齡 (18-35)</label>
+                                        <input className={`${inputClass} ${validation.age ? 'border-red-300 bg-red-50 text-red-600' : ''}`} type="number" inputMode="decimal" value={formData.age} onChange={e => setFormData({...formData, age: e.target.value})} />
+                                    </div>
+                                    <div><label className={labelClass}>體重 (kg)</label><input className={inputClass} type="number" inputMode="decimal" value={formData.weight} onChange={e => setFormData({...formData, weight: e.target.value})} /></div>
+                                </div>
+                                <div className="grid grid-cols-2 gap-4">
+                                    <div><label className={labelClass}>身高 (cm)</label><input className={inputClass} type="number" inputMode="decimal" value={formData.height} onChange={e => setFormData({...formData, height: e.target.value})} /></div>
+                                    <div><label className={labelClass}>BMI</label><div className={`${inputClass} bg-blue-50 text-blue-600 font-black flex items-center`}>{bmi || '--'}</div></div>
+                                </div>
+                                <label className={labelClass}>場上位置</label>
+                                <select className={inputClass} value={formData.position} onChange={e => setFormData({...formData, position: e.target.value})}>
+                                    <option>主攻手/大砲手</option><option>攔中手/快攻手</option><option>副攻手/舉對</option><option>舉球員/二傳手</option><option>自由球員</option>
+                                </select>
+                                <div className="grid grid-cols-2 gap-4">
+                                    <div><label className={labelClass}>球齡 (需 ≥ 2年)</label><input className={`${inputClass} ${validation.years ? 'border-red-300 bg-red-50 text-red-600' : ''}`} type="number" inputMode="decimal" value={formData.yearsPlayed} onChange={e => setFormData({...formData, yearsPlayed: e.target.value})} /></div>
+                                    <div><label className={labelClass}>每週時數 (需 ≥ 4小時)</label><input className={`${inputClass} ${validation.hours ? 'border-red-300 bg-red-50 text-red-600' : ''}`} type="number" inputMode="decimal" value={formData.trainingHours} onChange={e => setFormData({...formData, trainingHours: e.target.value})} /></div>
+                                </div>
+                                <label className={labelClass}>排除條件：疼痛病史</label>
+                                <div className="flex gap-3">
+                                    {['No', 'Yes'].map(opt => (
+                                        <button key={opt} onClick={() => setFormData({...formData, pain6Months: opt})} className={`flex-1 py-4 rounded-2xl font-bold transition-all ${formData.pain6Months === opt ? 'bg-slate-900 text-white shadow-md' : 'bg-slate-100 text-slate-400'}`}>{opt}</button>
+                                    ))}
+                                </div>
+                                {formData.pain6Months === 'Yes' && (
+                                    <div className="p-5 bg-orange-50 rounded-3xl mt-4 border border-orange-100 space-y-4 text-left">
+                                        <div><label className="text-[10px] font-black text-orange-600 mb-2 block uppercase">疼痛位置</label><input className={inputClass} value={formData.painDetails.location} onChange={e => setFormData({...formData, painDetails: {...formData.painDetails, location: e.target.value}})} placeholder="例如：左肩" /></div>
+                                        <div><label className="text-[10px] font-black text-orange-600 mb-2 block uppercase">NRS 指數 (需 &lt; 3)</label><input className={`${inputClass} bg-white shadow-inner ${validation.nrs ? 'text-red-600 border-red-300' : ''}`} type="number" inputMode="numeric" value={formData.painDetails.nrs} onChange={e => setFormData({...formData, painDetails: {...formData.painDetails, nrs: e.target.value}})} /></div>
+                                    </div>
+                                )}
+                                <label className={labelClass}>排除條件：手術史</label>
+                                <div className="flex gap-3 text-left">
+                                    {['No', 'Yes'].map(opt => (
+                                        <button key={opt} onClick={() => setFormData({...formData, surgeryHistory: opt})} className={`flex-1 py-4 rounded-2xl font-bold transition-all ${formData.surgeryHistory === opt ? 'bg-slate-900 text-white shadow-md' : 'bg-slate-100 text-slate-400'}`}>{opt}</button>
+                                    ))}
+                                </div>
+                                {formData.surgeryHistory === 'Yes' && (
+                                    <div className="p-5 bg-red-50 rounded-3xl mt-4 border border-red-100 space-y-3">
+                                        <div className="flex items-center gap-2 mb-2 text-left"><Icon name="alert-circle" className="text-red-500" size={16}/><span className="text-red-600 font-bold text-xs">有手術史不符合收案標準</span></div>
+                                        <input className={inputClass} placeholder="手術時間" value={formData.surgeryDetails.time} onChange={e => setFormData({...formData, surgeryDetails: {...formData.surgeryDetails, time: e.target.value}})} />
+                                        <input className={inputClass} placeholder="手術原因" value={formData.surgeryDetails.reason} onChange={e => setFormData({...formData, surgeryDetails: {...formData.surgeryDetails, reason: e.target.value}})} />
+                                        <textarea className={inputClass + " h-20 resize-none"} placeholder="手術內容..." value={formData.surgeryDetails.content} onChange={e => setFormData({...formData, surgeryDetails: {...formData.surgeryDetails, content: e.target.value}})} />
+                                    </div>
+                                )}
+                            </div>
+                        )}
+
+                        {step === 2 && (
+                            <div className="space-y-6 py-4 animate-in text-left">
+                                <h2 className="text-2xl font-black text-slate-800 tracking-tight text-left">肩部動作控制</h2>
+                                <div className="bg-slate-50 p-6 rounded-[32px] border border-slate-100 shadow-sm text-left">
+                                    <label className="font-black text-slate-700 text-sm block mb-4">KMRT 測試 (60° 中立位)</label>
+                                    <div className="flex gap-3">
+                                        <button onClick={() => setFormData({...formData, kmrt: {...formData.kmrt, success: true}})} className={`flex-1 py-4 rounded-2xl font-bold transition-all ${formData.kmrt.success === true ? 'bg-green-600 text-white shadow-lg' : 'bg-white text-slate-300 border'}`}>Pass</button>
+                                        <button onClick={() => setFormData({...formData, kmrt: {...formData.kmrt, success: false}})} className={`flex-1 py-4 rounded-2xl font-bold transition-all ${formData.kmrt.success === false ? 'bg-red-500 text-white shadow-lg' : 'bg-white text-slate-300 border'}`}>Fail</button>
+                                    </div>
+                                    {formData.kmrt.success === false && (
+                                        <div className="grid grid-cols-1 gap-2 mt-4 text-left">
+                                            {['Downward Rotation', 'Anterior Tilt', 'Elevation', 'Anterior Translation'].map(item => (
+                                                <button key={item} onClick={() => toggleKMRTItem(item)} className={`p-4 rounded-2xl font-bold text-left border transition-all flex justify-between items-center ${formData.kmrt.uncontrol?.includes(item) ? 'bg-red-50 border-red-500 text-red-700' : 'bg-white text-slate-400'}`}>
+                                                    <span className="text-xs">{item}</span>{formData.kmrt.uncontrol?.includes(item) && <Icon name="check-circle" size={16} />}</button>
+                                            ))}
+                                        </div>
+                                    )}
+                                </div>
+                                <div className="bg-slate-50 p-6 rounded-[32px] border border-slate-100 shadow-sm text-left">
+                                    <label className="font-black text-slate-700 text-sm block mb-4">SDT 測試 (3-5 lbs)</label>
+                                    <div className="flex gap-3">
+                                        <button onClick={() => handleSDTProminence('No')} className={`flex-1 py-4 rounded-2xl font-bold transition-all ${formData.sdt.scapularProminence === 'No' ? 'bg-green-600 text-white shadow-lg' : 'bg-white text-slate-300 border'}`}>No</button>
+                                        <button onClick={() => handleSDTProminence('Yes')} className={`flex-1 py-4 rounded-2xl font-bold transition-all ${formData.sdt.scapularProminence === 'Yes' ? 'bg-orange-500 text-white shadow-lg' : 'bg-white text-slate-300 border'}`}>Yes</button>
+                                    </div>
+                                    {formData.sdt.scapularProminence === 'Yes' && (
+                                        <div className="grid grid-cols-1 gap-2 mt-4 text-left">
+                                            {['Type I', 'Type II', 'Type III'].map(type => (
+                                            <button key={type} onClick={() => toggleSDTType(type)} className={`p-4 rounded-2xl font-bold text-left border transition-all flex justify-between items-center ${formData.sdt.type?.includes(type) ? 'bg-orange-50 border-orange-500 text-orange-700 shadow-sm' : 'bg-white text-slate-400'}`}>
+                                                <span className="text-xs">{type}</span>{formData.sdt.type?.includes(type) && <Icon name="check-circle" size={18} />}</button>
+                                            ))}
+                                        </div>
+                                    )}
+                                </div>
+                            </div>
+                        )}
+
+                        {step === 3 && (
+                            <div className="space-y-6 py-4 animate-in text-left">
+                                <h2 className="text-2xl font-black text-slate-800 tracking-tight text-left text-slate-900">力量基準值 (Baseline)</h2>
+                                <div className="p-8 bg-slate-900 rounded-[40px] text-white shadow-2xl relative overflow-hidden text-left">
+                                    <div className="absolute -top-10 -right-10 w-40 h-40 bg-blue-500 rounded-full blur-3xl opacity-20"></div>
+                                    <p className="text-[10px] font-black text-blue-400 uppercase tracking-widest mb-6">Baseline 等長力量峰值 (kg)</p>
+                                    <div className="grid grid-cols-3 gap-3">
+                                        {formData.baselineStrength.map((v, i) => (
+                                            <div key={i}><p className="text-[9px] mb-1 font-bold text-slate-400 text-center uppercase">Trial {i+1}</p>
+                                                <input className="w-full bg-slate-800 border-none rounded-2xl p-4 text-center font-black text-lg text-white outline-none focus:ring-2 focus:ring-blue-500 transition-all" type="number" inputMode="decimal" value={v} onChange={e => { const newStr = [...formData.baselineStrength]; newStr[i] = e.target.value; setFormData({...formData, baselineStrength: newStr}); }} />
+                                            </div>
+                                        ))}
+                                    </div>
+                                    <div className="mt-8 pt-8 border-t border-slate-800 flex justify-between items-end">
+                                        <span className="text-slate-500 text-xs font-bold uppercase tracking-widest">平均基準值</span>
+                                        <div className="text-right"><span className="text-4xl font-black text-blue-400">{baselineMean}</span> <span className="text-slate-500 text-sm">kg</span></div>
+                                    </div>
+                                </div>
+                            </div>
+                        )}
+
+                        {step === 4 && (
+                            <div className="space-y-6 py-4 animate-in text-left text-slate-900 font-bold">
+                                <div className="flex justify-between items-center px-1"><h2 className="text-2xl font-black text-slate-800 tracking-tight">動態疲勞測試</h2><button onClick={() => setFormData({ ...formData, fatigueSets: [...formData.fatigueSets, { reps: '', rpe: '', strength: '' }] })} className="bg-blue-600 text-white text-[10px] px-4 py-2.5 rounded-2xl font-black shadow-lg">+ 新增組別</button></div>
+                                <div className="space-y-4">
+                                    {formData.fatigueSets.map((set, idx) => {
+                                        const powerDrop = Number(baselineMean) > 0 ? ((Number(baselineMean) - Number(set.strength)) / Number(baselineMean)) * 100 : 0;
+                                        const repsMet = idx > 0 && Number(formData.fatigueSets[0]?.reps) > 0 && Number(set.reps) < (Number(formData.fatigueSets[0].reps) * 0.5);
+                                        const rpeMet = Number(set.rpe) >= 15;
+                                        const forceMet = powerDrop > 25;
+                                        const isFatigued = repsMet && rpeMet && forceMet;
+                                        return (
+                                            <div key={idx} className={`p-6 rounded-[32px] border-2 transition-all relative overflow-hidden text-left ${isFatigued ? 'bg-red-50 border-red-200' : 'bg-white border-slate-100 shadow-sm'}`}>
+                                                <div className="flex justify-between items-center mb-4 text-left"><div className="flex items-center gap-2"><span className={`text-[10px] font-black px-3 py-1 rounded-full ${isFatigued ? 'bg-red-200 text-red-700' : 'bg-slate-100 text-slate-500'}`}>SET {idx + 1}</span>{isFatigued && <div className="text-[10px] font-black text-red-600 flex items-center gap-1 animate-pulse"><Icon name="zap" size={14}/> 已疲勞</div>}</div><button onClick={() => { const nl = [...formData.fatigueSets]; nl.splice(idx, 1); setFormData({...formData, fatigueSets: nl}); }} className="text-slate-300 hover:text-red-500"><Icon name="trash-2" size={16}/></button></div>
+                                                <div className="grid grid-cols-3 gap-3 mb-4 text-left">
+                                                    <div><p className="text-[9px] font-bold text-slate-400 text-center uppercase mb-1">Reps</p><input className={inputClass + " text-sm p-3 text-center"} type="number" inputMode="numeric" value={set.reps} onChange={e => { const nl = [...formData.fatigueSets]; nl[idx].reps = e.target.value; setFormData({...formData, fatigueSets: nl}); }} /></div>
+                                                    <div><p className="text-[9px] font-bold text-slate-400 text-center uppercase mb-1">RPE</p><input className={inputClass + " text-sm p-3 text-center"} type="number" inputMode="numeric" value={set.rpe} onChange={e => { const nl = [...formData.fatigueSets]; nl[idx].rpe = e.target.value; setFormData({...formData, fatigueSets: nl}); }} /></div>
+                                                    <div><p className="text-[9px] font-bold text-slate-400 text-center uppercase mb-1">Force</p><input className={inputClass + " text-sm p-3 text-center"} type="number" inputMode="decimal" value={set.strength} onChange={e => { const nl = [...formData.fatigueSets]; nl[idx].strength = e.target.value; setFormData({...formData, fatigueSets: nl}); }} /></div>
+                                                </div>
+                                                <div className="flex flex-wrap gap-2 pt-2 border-t border-slate-50 text-left">
+                                                    <div className={`flex items-center gap-1 px-2.5 py-1 rounded-full text-[9px] font-bold ${repsMet ? 'bg-orange-100 text-orange-600 ring-1 ring-orange-200' : 'bg-slate-50 text-slate-300'}`}><Icon name="zap" size={10} className={repsMet ? 'fill-orange-500' : ''}/>次數&lt;50%</div>
+                                                    <div className={`flex items-center gap-1 px-2.5 py-1 rounded-full text-[9px] font-bold ${rpeMet ? 'bg-orange-100 text-orange-600 ring-1 ring-orange-200' : 'bg-slate-50 text-slate-300'}`}><Icon name="zap" size={10} className={rpeMet ? 'fill-orange-500' : ''}/>RPE≥15</div>
+                                                    <div className={`flex items-center gap-1 px-2.5 py-1 rounded-full text-[9px] font-bold ${forceMet ? 'bg-orange-100 text-orange-600 ring-1 ring-orange-200' : 'bg-slate-50 text-slate-300'}`}><Icon name="zap" size={10} className={forceMet ? 'fill-orange-500' : ''}/>力量↓25%</div>
+                                                </div>
+                                            </div>
+                                        );
+                                    })}
+                                </div>
+                            </div>
+                        )}
+                    </div>
+
+                    <footer className="fixed bottom-0 left-0 right-0 p-4 bg-white/95 backdrop-blur-md border-t border-slate-100 z-50 w-full max-w-md mx-auto shadow-2xl">
+                        <div className="flex flex-col gap-2">
+                            <div className="flex gap-2">
+                                {step > 1 && <button onClick={() => setStep(step - 1)} className="flex-1 bg-slate-100 text-slate-600 font-black py-2.5 rounded-2xl active:scale-95 transition-all text-xs flex items-center justify-center gap-1"><Icon name="chevron-left" size={14}/> 上一步</button>}
+                                {step < 4 && <button onClick={() => setStep(step + 1)} className="flex-1 bg-slate-900 text-white font-black py-2.5 rounded-2xl active:scale-95 transition-all text-xs flex items-center justify-center gap-1">下一步 <Icon name="chevron-right" size={14}/></button>}
+                            </div>
+                            <div className="flex gap-2 text-left">
+                                <button onClick={onCancel} className="flex-1 bg-slate-50 text-slate-400 font-bold py-3 rounded-2xl active:scale-95 transition-all text-[10px] border border-slate-100 flex items-center justify-center gap-1 text-left"><Icon name="x" size={12}/> 取消儲存</button>
+                                <button onClick={onSave} className="flex-[2.5] bg-blue-600 text-white font-black py-3 rounded-2xl shadow-lg flex items-center justify-center gap-2 active:scale-95 transition-all text-sm"><Icon name="save" size={18}/> {editingId ? '更新個案' : '儲存收案'}</button>
+                            </div>
+                        </div>
+                    </footer>
+                </div>
+            );
+        };
+
+        // --- 主組件：App (含 Firebase 狀態管理) ---
+        const App = () => {
+            const [view, setView] = useState('dashboard');
+            const [user, setUser] = useState(null);
+            const [cases, setCases] = useState([]);
+            const [editingId, setEditingId] = useState(null);
+            const [isLoading, setIsLoading] = useState(true);
+
+            const initialFormState = {
+                name: '', age: '', height: '', weight: '', dominantHand: '右手', yearsPlayed: '', position: '主攻手/大砲手', trainingHours: '',
+                pain6Months: null, painDetails: { location: '', nrs: 0 },
+                surgeryHistory: null, surgeryDetails: { time: '', reason: '', content: '' },
+                kmrt: { success: null, uncontrol: [] },
+                sdt: { scapularProminence: null, type: [] },
+                baselineStrength: ['', '', ''], fatigueSets: []
+            };
+
+            const [formData, setFormData] = useState(initialFormState);
+
+            // --- 1. Firebase 認證 ---
+            useEffect(() => {
+                const initAuth = async () => {
+                    try {
+                        if (typeof window.__initial_auth_token !== 'undefined' && window.__initial_auth_token) {
+                            await signInWithCustomToken(auth, window.__initial_auth_token);
+                        } else {
+                            await signInAnonymously(auth);
+                        }
+                    } catch (e) { 
+                        console.error("Firebase Auth Error", e); 
+                        setIsLoading(false);
+                    }
+                };
+                initAuth();
+                const unsubscribe = onAuthStateChanged(auth, (u) => {
+                    setUser(u);
+                    if (!u) setIsLoading(false);
+                });
+                return () => unsubscribe();
+            }, []);
+
+            // --- 2. 從 Firebase 自動同步並載入資料 ---
+            useEffect(() => {
+                if (!user) return;
+                setIsLoading(true);
+                
+                // 使用共用的 public data path，確保同一個 app_id 在各裝置互通
+                const casesRef = collection(db, 'artifacts', appId, 'public', 'data', 'cases');
+                
+                const unsubscribe = onSnapshot(casesRef, (snapshot) => {
+                    const data = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id }));
+                    // 根據存檔時間排序 (最新的在最上面)
+                    const sortedData = data.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+                    setCases(sortedData);
+                    setIsLoading(false);
+                }, (err) => {
+                    console.error("Firestore sync error", err);
+                    setIsLoading(false);
+                });
+                
+                return () => unsubscribe();
+            }, [user]);
+
+            const bmi = useMemo(() => { 
+                if (formData.height && formData.weight) { 
+                    const h = formData.height / 100; 
+                    return (formData.weight / (h * h)).toFixed(1); 
+                } 
+                return null; 
+            }, [formData.height, formData.weight]);
+            
+            const baselineMean = useMemo(() => calculateMean(formData.baselineStrength), [formData.baselineStrength]);
+
+            // --- 3. 儲存時寫入 Firebase ---
+            const handleSaveCase = async () => {
+                if (!user) return;
+                const finalName = formData.name.trim() || `個案 ${new Date().toLocaleTimeString()}`;
+                const age = Number(formData.age);
+                const years = Number(formData.yearsPlayed);
+                const hours = Number(formData.trainingHours);
+                const nrs = Number(formData.painDetails.nrs);
+                
+                const isEligible = age >= 18 && age <= 35 && years >= 2 && hours >= 4 && (formData.pain6Months === 'No' || nrs < 3) && formData.surgeryHistory === 'No';
+                
+                const docId = editingId || Date.now().toString();
+                const caseData = { 
+                    ...formData, 
+                    name: finalName, 
+                    date: formData.date || new Date().toLocaleDateString(), 
+                    bmi, 
+                    isEligible,
+                    timestamp: formData.timestamp || Date.now()
+                };
+
+                try {
+                    const casesRef = collection(db, 'artifacts', appId, 'public', 'data', 'cases');
+                    // 儲存至雲端，onSnapshot 會自動更新畫面
+                    await setDoc(doc(casesRef, docId), caseData);
+                    
+                    setFormData(initialFormState); 
+                    setEditingId(null); 
+                    setView('dashboard');
+                } catch (e) { 
+                    console.error("Save failed", e); 
+                    alert("儲存失敗，請檢查網路連線");
+                }
+            };
+
+            // --- 4. 刪除時從 Firebase 移除 ---
+            const handleDeleteCase = async (id) => {
+                if (!user) return;
+                try {
+                    const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'cases', id.toString());
+                    await deleteDoc(docRef);
+                } catch (e) { console.error("Delete failed", e); }
+            };
+
+            const exportToExcel = () => {
+                if (!window.XLSX) return;
+                const wb = window.XLSX.utils.book_new();
+                
+                const ws1 = window.XLSX.utils.json_to_sheet(cases.map(c => ({
+                    ID: c.id, 姓名: c.name, 日期: c.date, 年齡: c.age, BMI: c.bmi, 身高_cm: c.height, 體重_kg: c.weight, 場上位置: c.position, 球齡_年: c.yearsPlayed, 訓練量_小時: c.trainingHours, 收案資格: c.isEligible ? '符合' : '不符合', 疼痛病史: c.pain6Months, 疼痛位置: c.painDetails.location, 疼痛NRS分數: c.painDetails.nrs, 手術病史: c.surgeryHistory, 手術時間: c.surgeryDetails.time, 手術原因: c.surgeryDetails.reason, 手術內容: c.surgeryDetails.content, KMRT測試結果: c.kmrt.success === true ? 'Pass' : 'Fail', KMRT補償動作: c.kmrt.uncontrol?.join(', ') || 'None', SDT是否有突出: c.sdt.scapularProminence, SDT分型: c.sdt.type?.join(', ') || 'None'
+                })));
+
+                const ws2 = window.XLSX.utils.json_to_sheet(cases.map(c => {
+                    const row = { ID: c.id, 姓名: c.name, Baseline_Trial1: c.baselineStrength[0], Baseline_Trial2: c.baselineStrength[1], Baseline_Trial3: c.baselineStrength[2], Baseline_Mean: calculateMean(c.baselineStrength), Baseline_SD: calculateSD(c.baselineStrength) };
+                    for (let i = 0; i < 15; i++) { 
+                        const set = c.fatigueSets[i] || {}; 
+                        row[`Set${i+1}_Reps`] = set.reps || ''; 
+                        row[`Set${i+1}_RPE`] = set.rpe || ''; 
+                        row[`Set${i+1}_Force`] = set.strength || ''; 
+                    }
+                    return row;
+                }));
+                
+                window.XLSX.utils.book_append_sheet(wb, ws1, "基本與動控");
+                window.XLSX.utils.book_append_sheet(wb, ws2, "實驗數據");
+                window.XLSX.writeFile(wb, `Shoulder_Research_Export_${new Date().toISOString().split('T')[0]}.xlsx`);
+            };
+
+            return (
+                <div className="app-container">
+                    <Header title={view === 'dashboard' ? "個案管理中心" : "實驗數據錄入"} showBack={view !== 'dashboard'} onBack={() => setView('dashboard')} />
+                    <div className="content-wrapper">
+                        {view === 'dashboard' ? (
+                            <Dashboard 
+                                cases={cases} 
+                                isLoading={isLoading}
+                                onAdd={() => { setFormData(initialFormState); setEditingId(null); setView('addCase'); }} 
+                                onEdit={(c) => { setFormData(c); setEditingId(c.id); setView('addCase'); }} 
+                                onDelete={handleDeleteCase} 
+                                onExport={exportToExcel} 
+                            />
+                        ) : (
+                            <AddCaseForm 
+                                formData={formData} 
+                                setFormData={setFormData} 
+                                onSave={handleSaveCase} 
+                                onCancel={() => setView('dashboard')} 
+                                editingId={editingId} 
+                                bmi={bmi} 
+                                baselineMean={baselineMean} 
+                            />
+                        )}
+                    </div>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
